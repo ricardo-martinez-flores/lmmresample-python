@@ -83,6 +83,19 @@ class Design:
     def n_theta(self) -> int:
         return sum(b.n_theta for b in self.blocks)
 
+    def with_fixed_data(self, data: pd.DataFrame) -> "Design":
+        """Same random-effects design with the fixed effects re-evaluated on
+        ``data`` (same rows as the fit). The cached Z'Z is reused."""
+        X = np.asarray(self.fixed_spec.get_model_matrix(data), dtype=float)
+        new = Design(parsed=self.parsed, X=X, x_names=self.x_names, Z=self.Z,
+                     blocks=self.blocks, rows=self.rows,
+                     fixed_spec=self.fixed_spec)
+        old = getattr(self, "_cross_cache", None)
+        if old is not None:
+            new._cross_cache = dict(ZtZ=old["ZtZ"], ZtZ_dense=old["ZtZ_dense"],
+                                    ZtX=np.asarray(self.Z.T @ X), XtX=X.T @ X)
+        return new
+
     def theta_lower(self) -> np.ndarray:
         """Lower bounds: 0 for the diagonal of each relative Cholesky factor."""
         lower = []
@@ -310,6 +323,7 @@ class LMMResult:
     criterion: float  # REML criterion or deviance (-2 log-likelihood)
     u: np.ndarray = field(repr=False)
     y: np.ndarray = field(repr=False, default=None)
+    data: pd.DataFrame | None = field(repr=False, default=None)
     converged: bool = True
     singular: bool = False
     n_evals: int = 0
@@ -366,39 +380,64 @@ class LMMResult:
         return out
 
     def predict(self, newdata: pd.DataFrame | None = None,
-                include_random: bool = True) -> np.ndarray:
+                include_random: bool | list[str] = True) -> np.ndarray:
         """Predictions for the data of the fit or for new data.
 
-        With ``include_random=True`` the conditional modes of the random
-        effects are added; levels not seen in the fit contribute zero.
+        ``include_random`` adds the conditional modes of the random effects:
+        all of them (``True``), none (``False``) or those of the listed terms
+        (labels as ``"(1 | participant)"``). Levels not seen in the fit
+        contribute zero.
         """
         d = self.design
+        if include_random is True:
+            chosen = {b.term.label for b in d.blocks}
+        elif include_random is False or include_random is None:
+            chosen = set()
+        else:
+            chosen = set(include_random)
+        b_all = _lambda_u(d, d.templates(self.theta), self.u)
         if newdata is None:
             eta = d.X @ self.beta
-            if include_random:
-                eta = eta + d.Z @ _lambda_u(d, d.templates(self.theta), self.u)
+            for b in d.blocks:
+                if b.term.label in chosen:
+                    sl = slice(b.offset, b.offset + b.size)
+                    eta = eta + d.Z[:, sl] @ b_all[sl]
             return eta
         X = np.asarray(d.fixed_spec.get_model_matrix(newdata), dtype=float)
         eta = X @ self.beta
-        if include_random:
-            for b, (_, tab) in zip(d.blocks, self.ranef().items()):
-                Xt = np.asarray(b.spec.get_model_matrix(newdata), dtype=float)
-                if b.term.group in newdata.columns:
-                    g = newdata[b.term.group]
-                else:
-                    g = newdata[b.term.group.split(":")].astype(str).agg(":".join, axis=1)
-                idx = pd.Index(b.levels).get_indexer(g)
-                coef = np.where(idx[:, None] >= 0, tab.to_numpy()[idx], 0.0)
-                eta = eta + np.sum(Xt * coef, axis=1)
+        for b in d.blocks:
+            if b.term.label not in chosen:
+                continue
+            tab = b_all[b.offset : b.offset + b.size].reshape(b.n_levels, b.k)
+            Xt = np.asarray(b.spec.get_model_matrix(newdata), dtype=float)
+            if b.term.group in newdata.columns:
+                g = newdata[b.term.group]
+            else:
+                g = newdata[b.term.group.split(":")].astype(str).agg(":".join, axis=1)
+            idx = pd.Index(b.levels).get_indexer(g)
+            coef = np.where(idx[:, None] >= 0, tab[idx], 0.0)
+            eta = eta + np.sum(Xt * coef, axis=1)
         return eta
 
     def residuals(self) -> np.ndarray:
         return self.y - self.predict()
 
-    def refit(self, y: np.ndarray) -> "LMMResult":
+    def refit(self, y: np.ndarray, warn: bool = True) -> "LMMResult":
         """Refit the same design to a new response, starting from this fit."""
+        data = None
+        if self.data is not None:
+            data = self.data.copy()
+            data[self.design.parsed.response] = y
         return fit_design(self.design, y, reml=self.reml, start=self.theta,
-                          formula=self.formula)
+                          formula=self.formula, data=data, warn=warn)
+
+    def refit_data(self, data: pd.DataFrame, warn: bool = True) -> "LMMResult":
+        """Refit to data with the same rows and random-effects structure but
+        new values of fixed-effect variables (e.g. a relabelled condition)."""
+        design = self.design.with_fixed_data(data)
+        y = np.asarray(data[self.design.parsed.response], dtype=float)
+        return fit_design(design, y, reml=self.reml, start=self.theta,
+                          formula=self.formula, data=data, warn=warn)
 
     def wald_chi2(self, columns: list[str]) -> float:
         """Wald chi-square of a set of fixed-effect coefficients."""
@@ -456,6 +495,8 @@ def fit_design(
     reml: bool = True,
     start: np.ndarray | None = None,
     formula: str = "",
+    data: pd.DataFrame | None = None,
+    warn: bool = True,
 ) -> LMMResult:
     prof = _Profile(design, y, reml=reml)
     lower = design.theta_lower()
@@ -470,7 +511,7 @@ def fit_design(
     RXinv = la.solve_triangular(s["RX"], np.eye(p), lower=False)
     vcov = sigma2 * RXinv @ RXinv.T
     singular = bool(np.any((lower == 0) & (theta < 1e-4)))
-    if not (best.success and np.isfinite(best.fun)):
+    if warn and not (best.success and np.isfinite(best.fun)):
         warnings.warn(f"The optimizer did not converge: {best.message}",
                       ConvergenceWarning, stacklevel=3)
     return LMMResult(
@@ -484,6 +525,7 @@ def fit_design(
         criterion=float(prof.deviance(theta)),
         u=s["u"],
         y=np.asarray(y, dtype=float),
+        data=data,
         converged=bool(best.success) and bool(np.isfinite(best.fun)),
         singular=singular,
         n_evals=nfev,
@@ -518,5 +560,7 @@ def lmer(
         Starting values of ``theta`` (e.g. from a previous fit).
     """
     design = build_design(formula, data)
-    y = np.asarray(data.iloc[design.rows][design.parsed.response], dtype=float)
-    return fit_design(design, y, reml=reml, start=start, formula=formula)
+    used = data.iloc[design.rows].reset_index(drop=True)
+    y = np.asarray(used[design.parsed.response], dtype=float)
+    return fit_design(design, y, reml=reml, start=start, formula=formula,
+                      data=used)

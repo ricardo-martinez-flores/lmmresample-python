@@ -1,8 +1,14 @@
 """Resampling inference for linear mixed models of trial-structured time series."""
 
+from .exchange import Exchange, exch_free, exch_signflip, exch_within
 from .formula import parse_formula
-from .lmm import LMMResult, build_design, fit_design, lmer
+from .lmm import ConvergenceWarning, LMMResult, build_design, fit_design, lmer
+from .perm import ConfoundingWarning, PermResult, perm_test
 
 __version__ = "0.0.1.dev0"
 
-__all__ = ["lmer", "LMMResult", "build_design", "fit_design", "parse_formula"]
+__all__ = [
+    "lmer", "LMMResult", "build_design", "fit_design", "parse_formula",
+    "perm_test", "PermResult", "Exchange", "exch_free", "exch_within", "exch_signflip",
+    "ConvergenceWarning", "ConfoundingWarning",
+]
