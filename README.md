@@ -1,22 +1,87 @@
 # lmmresample (Python)
 
-Python implementation of the R package
-[lmmresample](https://CRAN.R-project.org/package=lmmresample): permutation
-tests and bootstrap confidence intervals for linear mixed models of
-trial-structured physiological time series (pupillometry, eye movements,
-EEG, fNIRS).
+[![tests](https://github.com/ricardo-martinez-flores/lmmresample-python/actions/workflows/tests.yml/badge.svg)](https://github.com/ricardo-martinez-flores/lmmresample-python/actions/workflows/tests.yml)
 
-**Status: in development.** The native linear mixed model fitter is in place
-and reproduces lme4 (criterion within 1e-6, fixed effects within 1e-4
-standard errors on the reference models in `tests/reference`). The
-resampling functions are being ported.
+Permutation tests and bootstrap confidence intervals for linear mixed models
+of trial-structured physiological time series (pupillometry, eye movements,
+electroencephalography (EEG), functional near-infrared spectroscopy (fNIRS),
+heart rate). Python implementation of the R package
+[lmmresample](https://CRAN.R-project.org/package=lmmresample).
 
-```python
-import pandas as pd
-from lmmresample import lmer
+Consecutive samples of a physiological signal are strongly autocorrelated,
+so the Wald tests of a mixed model of the full time series overstate the
+evidence. lmmresample keeps your model and replaces its inference: trials or
+participants are resampled whole, so the dependence within them is carried
+into the reference distribution without being modelled.
 
-m = lmer("y ~ condition * time + (1 + condition | participant)", data)
-print(m)
+## Installation
+
+```bash
+pip install git+https://github.com/ricardo-martinez-flores/lmmresample-python
 ```
 
-License: MIT.
+Requires Python 3.10 or later, with numpy, scipy, pandas, formulaic and
+joblib.
+
+## Example
+
+```python
+import numpy as np
+from lmmresample import lmer, perm_test, boot_ci, exch_signflip, sim_blocks
+
+d = sim_blocks("within", n_participants=20, n_trials=20, n_time=50,
+               sampling_rate=25, effect_condition=0.3, ar1=0.95, seed=1)
+d["cond"] = np.where(d["condition"] == "B", 0.5, -0.5)
+
+m = lmer("y ~ cond * centred_ns(time, 4) + (1 + cond | participant)", d)
+perm_test(m, "cond:centred_ns(time, 4)", unit="trial",
+          exchange=exch_signflip("participant"), B=4999, seed=1, n_jobs=-1)
+boot_ci(m, cluster="participant", terms=["cond"], B=4999, seed=1, n_jobs=-1)
+```
+
+See the [tutorial](docs/tutorial.md) for the full workflow.
+
+## Functions
+
+| | |
+|---|---|
+| `lmer()` | Linear mixed model (lme4 syntax), fitted by REML or ML |
+| `perm_test()` | Permutation test of a term: relabelling or Freedman-Lane, sequential stopping |
+| `perm_maxt()`, `perm_spec()` | Family-wise tests across terms and models (max-t, min-p) |
+| `perm_pairwise()` | All pairs of levels of a factor as one family |
+| `boot_ci()` | Case or wild cluster bootstrap; expanded, percentile, basic and BCa intervals |
+| `perm_calibrate()` | Rejection rates of permutation and Wald tests in your design |
+| `diag_acf()`, `diag_timecourse()`, `diag_loso()`, `diag_agreement()` | Diagnostics |
+| `exch_within()`, `exch_signflip()`, `exch_free()` | Exchangeability of trials or participants |
+| `centred_ns()`, `ns()` | Natural spline bases (as `splines::ns()` in R) |
+| `sim_blocks()` | Simulated trial-structured data |
+
+## Relation to the R package
+
+The functions and their arguments follow the R package. The mixed model
+fitter is a native implementation of the algorithm of lme4 (Bates et al.,
+2015) and reproduces lme4: on the reference models in `tests/reference`,
+the REML criterion agrees to 1e-6 and the fixed effects to 1e-4 standard
+errors. Given the same permutations or bootstrap resamples, the null
+statistics, p-values and interval limits agree with the R package (with
+random slopes, to the optimizer tolerance of lme4's refits). Random numbers
+differ between the two languages, so results with the same seed differ by
+Monte Carlo error.
+
+Fitting is fast: the cross-products of the design are computed once, so each
+refit costs a factorization of the size of the random effects. With 404,000
+samples (67 participants, 90 trials, 67 samples), a model with random
+intercepts and slopes and 20 permutations runs in about 3 s.
+
+## Citation
+
+If you use lmmresample, please cite:
+
+Martínez-Flores, R., & Supèr, H. (2026). lmmresample: Resampling inference
+for mixed models of densely sampled time series (Version 0.1.0) [R
+package]. Comprehensive R Archive Network.
+https://doi.org/10.32614/CRAN.package.lmmresample
+
+## License
+
+MIT

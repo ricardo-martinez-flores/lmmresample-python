@@ -447,6 +447,19 @@ class LMMResult:
         return fit_design(design, y, reml=self.reml, start=self.theta,
                           formula=self.formula, data=data, warn=warn)
 
+    def _format_varcorr(self) -> str:
+        lines = [f" {'Groups':<14}{'Name':<22}{'Std.Dev.':>9}  Corr"]
+        for b, T in zip(self.design.blocks, self.design.templates(self.theta)):
+            S = self.sigma**2 * (T @ T.T)
+            sd = np.sqrt(np.diag(S))
+            for i, c in enumerate(b.columns):
+                cors = " ".join(
+                    f"{S[i, j] / (sd[i] * sd[j]):+.2f}" if sd[i] > 0 and sd[j] > 0 else "  NA"
+                    for j in range(i))
+                lines.append(f" {(b.term.group if i == 0 else ''):<14}{c:<22}{sd[i]:>9.4f}  {cors}")
+        lines.append(f" {'Residual':<14}{'':<22}{self.sigma:>9.4f}")
+        return "\n".join(lines)
+
     def wald_chi2(self, columns: list[str]) -> float:
         """Wald chi-square of a set of fixed-effect coefficients."""
         idx = [self.design.x_names.index(c) for c in columns]
@@ -461,7 +474,7 @@ class LMMResult:
         return (
             f"Linear mixed model fit by {'REML' if self.reml else 'ML'}\n"
             f"Formula: {self.formula}\n{crit}: {self.criterion:.4f}\n\n"
-            f"Random effects:\n{self.varcorr().to_string(index=False)}\n\n"
+            f"Random effects:\n{self._format_varcorr()}\n\n"
             f"Fixed effects:\n{tab.to_string()}\n"
             f"n = {self.design.n}{'; singular fit' if self.singular else ''}"
             f"{'' if self.converged else '; NOT CONVERGED: ' + self.message}"

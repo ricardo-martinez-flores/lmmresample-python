@@ -249,7 +249,7 @@ class PermResult:
         stat = f"{name}{'(' + str(self.df) + ')' if self.stat_type == 'chi2' else ''}"
         lines.append(f"Statistic: {stat} = {self.statistic:.3f}")
         p = "< 0.001" if self.p_value < 0.001 else f"= {self.p_value:.3f}"
-        lines.append(f"p-value:   {p} ({self.alternative})")
+        lines.append(f"p-value:   {p}" + ("" if self.stat_type == "chi2" else f" ({self.alternative})"))
         run = f"Resamples: {self.B_used} of {self.B_run} permutations used"
         if self.stopped_early:
             run += f" (stopped early after {self.sequential} exceedances; maximum {self.B})"
