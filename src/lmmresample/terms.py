@@ -71,7 +71,7 @@ def _evaluate(expr: str, data: pd.DataFrame) -> np.ndarray | None:
         mm = model_matrix(f"0 + {expr}", data, na_action="ignore")
     except Exception:  # noqa: BLE001
         return None
-    if any("[" in c for c in mm.columns):  # categorical encoding
+    if any("[T." in c or "[S." in c for c in mm.columns):  # categorical encoding
         return None
     return np.asarray(mm, dtype=float)
 
