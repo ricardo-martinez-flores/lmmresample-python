@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 from formulaic import model_matrix
 
-from .lmm import LMMResult
+from .lmm import LMMResult, join_columns
 
 
 def _factors(term) -> frozenset[str]:
@@ -97,7 +97,7 @@ def _rhs(labels: list[str], intercept: bool) -> str:
 def _constant_within(data: pd.DataFrame, var: str, group_vars: list[str]) -> bool:
     if var not in data.columns or not all(g in data.columns for g in group_vars):
         return False
-    g = data[group_vars].astype(str).agg(":".join, axis=1)
+    g = join_columns(data, group_vars)
     return bool((data[var].astype(str).groupby(g).nunique() <= 1).all())
 
 
@@ -165,7 +165,7 @@ def random_terms_above_units(model: LMMResult, data: pd.DataFrame,
         group_vars = b.term.group.split(":")
         if not all(g in data.columns for g in group_vars):
             continue
-        g = data[group_vars].astype(str).agg(":".join, axis=1)
+        g = join_columns(data, group_vars)
         if (g.groupby(np.asarray(unit_block)).nunique() == 1).all():
             out.append(b.term.label)
     return out

@@ -21,7 +21,7 @@ from .exchange import (
     generate_relabels,
     unique_in_order,
 )
-from .lmm import LMMResult, lmer
+from .lmm import LMMResult, _variables, fit_design, lmer
 from .terms import random_terms_above_units, reduced_formula
 
 
@@ -40,13 +40,35 @@ class RelabelEngine:
         self.exchange = exchange
         self.units = u
         self.n_units = len(u.ids)
+        # Only the columns of the fixed effects are needed to refit: copying
+        # them alone is much cheaper than copying the whole data set
+        cols = [c for c in data.columns
+                if c in _variables(model.design.parsed.fixed) or c == variable]
+        self.base = data[cols]
+
+    @property
+    def unit_ids(self):
+        return self.units.ids
+
+    @property
+    def unit_values(self):
+        return np.asarray(self.model.data[self.variable].iloc[self.units.first_row]
+                          .astype(str))
+
+    def translate(self, draws: np.ndarray, ref: "RelabelEngine") -> np.ndarray:
+        """Express draws of another engine on the same units in this
+        engine's order of units and coding of values."""
+        unit_map = pd.Index(ref.units.ids).get_indexer(self.units.ids)
+        code_map = pd.Index([str(v) for v in self.distinct]).get_indexer(
+            [str(v) for v in ref.distinct])
+        return code_map[draws[unit_map, :]]
 
     def draw(self, B: int, rng: np.random.Generator) -> np.ndarray:
         return generate_relabels(self.codes, self.units.block,
                                  self.exchange.type, B, rng)
 
     def make_data(self, draws: np.ndarray, b: int) -> pd.DataFrame:
-        newdata = self.model.data.copy()
+        newdata = self.base.copy()
         newvals = self.distinct[draws[:, b]][self.units.row_unit]
         col = newdata[self.variable]
         if isinstance(col.dtype, pd.CategoricalDtype):
@@ -55,7 +77,9 @@ class RelabelEngine:
         return newdata
 
     def refit(self, draws: np.ndarray, b: int) -> LMMResult:
-        return self.model.refit_data(self.make_data(draws, b), warn=False)
+        m = self.model
+        design = m.design.with_fixed_data(self.make_data(draws, b))
+        return fit_design(design, m.y, reml=m.reml, start=m.theta, warn=False)
 
 
 class FreedmanLaneEngine:
@@ -119,6 +143,17 @@ class FreedmanLaneEngine:
         self.units = u
         self.n_units = n_units
 
+    @property
+    def unit_ids(self):
+        return self.units.ids
+
+    def translate(self, draws: np.ndarray, ref: "FreedmanLaneEngine") -> np.ndarray:
+        if self.exchange.type == "signflip":
+            return draws[pd.Index(ref.block_ids).get_indexer(self.block_ids), :]
+        unit_map = pd.Index(ref.units.ids).get_indexer(self.units.ids)
+        inv = pd.Index(self.units.ids).get_indexer(ref.units.ids)
+        return inv[draws[unit_map, :]]
+
     def draw(self, B: int, rng: np.random.Generator) -> np.ndarray:
         if self.exchange.type == "signflip":
             return rng.choice(np.array([-1, 1]), size=(len(self.block_ids), B))
@@ -133,4 +168,6 @@ class FreedmanLaneEngine:
         return self.fitted_r + e
 
     def refit(self, draws: np.ndarray, b: int) -> LMMResult:
-        return self.model.refit(self.make_response(draws, b), warn=False)
+        m = self.model
+        return fit_design(m.design, self.make_response(draws, b), reml=m.reml,
+                          start=m.theta, warn=False)

@@ -34,6 +34,14 @@ class ConvergenceWarning(UserWarning):
     """The optimizer of the variance parameters did not converge."""
 
 
+def join_columns(data: pd.DataFrame, columns: list[str]) -> pd.Series:
+    """Identifier of the combination of several columns ("a:b"), vectorised."""
+    cols = [data[c].astype(str) for c in columns]
+    if len(cols) == 1:
+        return cols[0]
+    return cols[0].str.cat(cols[1:], sep=":")
+
+
 # --------------------------------------------------------------------- design
 @dataclass
 class _Block:
@@ -154,7 +162,7 @@ def build_design(formula: str | ParsedFormula, data: pd.DataFrame) -> Design:
         if t.group in d.columns:
             g = d[t.group]
         else:
-            g = d[t.group.split(":")].astype(str).agg(":".join, axis=1)
+            g = join_columns(d, t.group.split(":"))
         codes, levels = pd.factorize(g, sort=True)
         terms.append((t, codes, levels))
     # As in lme4, terms are ordered by decreasing number of levels
@@ -413,7 +421,7 @@ class LMMResult:
             if b.term.group in newdata.columns:
                 g = newdata[b.term.group]
             else:
-                g = newdata[b.term.group.split(":")].astype(str).agg(":".join, axis=1)
+                g = join_columns(newdata, b.term.group.split(":"))
             idx = pd.Index(b.levels).get_indexer(g)
             coef = np.where(idx[:, None] >= 0, tab[idx], 0.0)
             eta = eta + np.sum(Xt * coef, axis=1)
