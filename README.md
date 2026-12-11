@@ -1,6 +1,9 @@
 # lmmresample (Python)
 
+[![PyPI](https://img.shields.io/pypi/v/lmmresample)](https://pypi.org/project/lmmresample/)
+[![Python](https://img.shields.io/pypi/pyversions/lmmresample)](https://pypi.org/project/lmmresample/)
 [![tests](https://github.com/ricardo-martinez-flores/lmmresample-python/actions/workflows/tests.yml/badge.svg)](https://github.com/ricardo-martinez-flores/lmmresample-python/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/ricardo-martinez-flores/lmmresample-python/blob/main/LICENSE)
 
 Permutation tests and bootstrap confidence intervals for linear mixed models
 of trial-structured physiological time series (pupillometry, eye movements,
@@ -39,9 +42,9 @@ perm_test(m, "cond:centred_ns(time, 4)", unit="trial",
 boot_ci(m, cluster="participant", terms=["cond"], B=4999, seed=1, n_jobs=-1)
 ```
 
-See the [tutorial](docs/tutorial.md) for the full workflow with the public
+See the [tutorial](https://github.com/ricardo-martinez-flores/lmmresample-python/blob/main/docs/tutorial.md) for the full workflow with the public
 pupillometry data of the paper, where the results match the R package, and
-the [quick start](docs/quickstart.md) for a short example with simulated
+the [quick start](https://github.com/ricardo-martinez-flores/lmmresample-python/blob/main/docs/quickstart.md) for a short example with simulated
 data.
 
 ## Functions
@@ -78,6 +81,11 @@ intercepts and slopes and 20 permutations runs in about 3 s. In the
 tutorial, the permutation test of the condition-by-time interaction in
 401,263 samples (4999 permutations, random slopes) takes about 4 minutes on
 two cores.
+
+## Authors
+
+* Ricardo Martínez-Flores (maintainer), [ORCID 0000-0002-8435-2710](https://orcid.org/0000-0002-8435-2710)
+* Hans Supèr, [ORCID 0000-0001-9328-0096](https://orcid.org/0000-0001-9328-0096)
 
 ## Citation
 

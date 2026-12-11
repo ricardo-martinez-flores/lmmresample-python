@@ -12,7 +12,7 @@ from .perm import ConfoundingWarning, PermResult, perm_test
 from .simulate import sim_blocks
 from .splines import centred_ns, ns
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = [
     "lmer", "LMMResult", "build_design", "fit_design", "parse_formula",
