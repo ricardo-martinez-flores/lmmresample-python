@@ -17,7 +17,7 @@ into the reference distribution without being modelled.
 ## Installation
 
 ```bash
-pip install git+https://github.com/ricardo-martinez-flores/lmmresample-python
+pip install lmmresample
 ```
 
 Requires Python 3.10 or later, with numpy, scipy, pandas, formulaic and

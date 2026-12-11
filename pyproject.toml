@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lmmresample"
-version = "0.0.1.dev0"
+version = "0.1.0"
 description = "Resampling inference for linear mixed models of trial-structured time series"
 readme = "README.md"
 keywords = ["mixed models", "permutation test", "bootstrap", "pupillometry", "eye tracking", "EEG", "time series"]
