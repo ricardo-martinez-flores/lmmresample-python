@@ -1,173 +1,259 @@
-# Tutorial: inference for a pupil-like time course
+# Tutorial: pupil responses to targets and distractors
 
-This tutorial follows the workflow of the R package: fit the model, check
-its fit and the dependence in the data, then replace Wald inference with
-permutation tests and bootstrap intervals. The outputs below come from
-running [`tutorial.py`](tutorial.py). Use `B=4999` in real analyses; here
-`B=999` keeps the example quick (about 40 s on two cores).
+This tutorial analyses the public pupillometry data of the paper that
+introduces lmmresample (Martínez-Flores & Supèr, 2026), with the same data
+preparation, models and number of resamples as the analysis in R. The
+outputs come from running [`tutorial_pupil.py`](tutorial_pupil.py) on a
+laptop-class machine with 2 cores; the times shown are for that machine.
 
-## 1. Data
+For a shorter example with simulated data, see the [quick start](quickstart.md).
 
-`sim_blocks()` simulates 20 participants with 20 trials of 50 samples
-(25 Hz), a condition effect that rises from 0.8 s, and strongly
-autocorrelated residuals within trials (AR(1) = 0.95), as in pupil data.
+## Data
+
+Older adults with mild cognitive impairment performed a visual oddball task
+while pupil size was recorded at 33 Hz. Each trial has 67 samples (0-2 s)
+of baseline-corrected pupil size. Download
+`preprocessed_accepted_trials.csv.gz` from Zenodo
+(<https://doi.org/10.5281/zenodo.23160276>); pandas reads it compressed.
 
 ```python
 import numpy as np
+import pandas as pd
 from lmmresample import (boot_ci, diag_acf, diag_timecourse, exch_signflip,
-                         lmer, perm_test, sim_blocks)
+                         lmer, perm_test)
 
-d = sim_blocks("within", n_participants=20, n_trials=20, n_time=50,
-               sampling_rate=25, effect_condition=0.3, effect_onset=0.8,
-               ar1=0.95, seed=1)
-d["cond"] = np.where(d["condition"] == "B", 0.5, -0.5)
+raw = pd.read_csv("preprocessed_accepted_trials.csv.gz")
+d = pd.DataFrame({
+    "participant": raw["participant"].astype(str),
+    "trial": raw["participant"].astype(str) + "_" + raw["trial"].astype(str),
+    "condition": pd.Categorical(raw["stimulus"],
+                                categories=["Distractor", "Target"]),
+    "time": np.round(raw["timestamp_ms"]) / 1000,
+    "y": raw["pupil_bc"],
+}).dropna().reset_index(drop=True)
 ```
 
-## 2. Model
+```
+67 participants, 5989 trials (1205 targets), 401263 samples; trials per participant: median 103 (range 6-114)
+```
 
-The condition is coded -0.5/0.5 and time enters through a centred natural
-spline, so that `cond` is the condition effect at the average of the time
-course and can be tested while the interaction is in the model.
+Targets and distractors are presented in random order within each
+participant, so the condition labels of a participant's trials are
+exchangeable under the null hypothesis. All tests below sign-flip the labels
+of all trials of a participant at once:
 
 ```python
-m = lmer("y ~ cond * centred_ns(time, 4) + (1 + cond | participant)", d)
-print(m)
+signflip = exch_signflip("participant")
+```
+
+## 1. Trial means
+
+The simplest summary is one value per trial: the mean pupil size over the
+2 s.
+
+```python
+tr = (d.groupby(["participant", "trial", "condition"], observed=True)["y"]
+      .mean().rename("mean").reset_index())
+m1 = lmer("mean ~ condition + (1 + condition | participant)", tr)
+print(m1)
 ```
 
 ```
 Linear mixed model fit by REML
-Formula: y ~ cond * centred_ns(time, 4) + (1 + cond | participant)
-REML criterion: 61164.3544
+Formula: mean ~ condition + (1 + condition | participant)
+REML criterion: -12558.8660
 
 Random effects:
  Groups        Name                   Std.Dev.  Corr
- participant   Intercept                0.6368  
-               cond                     0.3245  -0.01
- Residual                               1.1108
+ participant   Intercept                0.0330  
+               condition[T.Target]      0.0503  -0.46
+ Residual                               0.0827
 
 Fixed effects:
-                             Estimate  Std. Error    t value
-Intercept                    0.692116    0.142608   4.853267
-cond                         0.100933    0.074250   1.359359
-centred_ns(time, 4)[1]       1.464816    0.038972  37.585938
-centred_ns(time, 4)[2]       0.765700    0.038363  19.959270
-centred_ns(time, 4)[3]       1.288511    0.076148  16.921209
-centred_ns(time, 4)[4]       0.283219    0.035583   7.959286
-cond:centred_ns(time, 4)[1]  0.229410    0.077945   2.943235
-cond:centred_ns(time, 4)[2]  0.194476    0.076726   2.534671
-cond:centred_ns(time, 4)[3] -0.091443    0.152295  -0.600430
-cond:centred_ns(time, 4)[4]  0.369048    0.071167   5.185671
-n = 20000
+                     Estimate  Std. Error   t value
+Intercept           -0.027537    0.004244 -6.487940
+condition[T.Target]  0.063445    0.006819  9.303533
+n = 5989
+
+Wald z test: p = 1.36e-20
 ```
 
-## 3. Diagnostics
-
-The residuals of consecutive samples are strongly correlated, so Wald tests,
-which treat the 20,000 samples as nearly independent, overstate the
-evidence.
+The permutation test refits the model 4999 times, each time with the
+condition labels of the trials swapped (or not) for each participant.
+`n_jobs=-1` uses all cores.
 
 ```python
-print(diag_acf(m, series="trial", time="time"))
+perm_test(m1, "condition", unit="trial", exchange=signflip, B=4999, seed=1,
+          n_jobs=-1)
 ```
 
 ```
-Residual autocorrelation within series (400 series, median length 50)
+Permutation test for `condition`
 
-AR(1) coefficient: 0.950 (corrected for short-series bias; raw lag-1 mean 0.832)
+Method:    Relabelling
+Exchange:  labels of `trial` swapped (sign-flipped) by `participant` (5989 units in 67 blocks)
+Statistic: t = 9.304
+p-value:   < 0.001 (two-sided)
+Resamples: 4999 of 4999 permutations used
+(145 s)
 ```
 
-The time course is well captured (no systematic mean residual):
+The bootstrap resamples participants with replacement. BCa and expanded
+percentile intervals can be computed from the same replicates:
 
 ```python
-print(diag_timecourse(m, time="time", by="condition", cluster="participant"))
+b1 = boot_ci(m1, cluster="participant", terms=["condition[T.Target]"],
+             ci="bca", B=4999, seed=1, n_jobs=-1)
+print(b1)
+b1.confint("expanded")
 ```
 
 ```
+Bootstrap 95% confidence intervals (BCa)
+
+Resampling: case bootstrap of `participant` (67 clusters)
+
+               term  estimate  conf_low  conf_high
+condition[T.Target]    0.0634    0.0506     0.0773
+
+Replicates: 4999 of 4999 used
+
+Expanded percentile interval from the same replicates: [0.0499, 0.0774]
+(144 s)
+```
+
+## 2. Time course
+
+The full time series (401,263 samples) shows when the difference between
+targets and distractors unfolds. Time enters through a natural spline
+centred to mean zero, so `condition` is the effect at the average of the
+time course.
+
+```python
+m2 = lmer("y ~ condition * centred_ns(time, 3) + (1 + condition | participant)", d)
+```
+
+```
+Linear mixed model fit by REML
+Formula: y ~ condition * centred_ns(time, 3) + (1 + condition | participant)
+REML criterion: -544073.9381
+
+Random effects:
+ Groups        Name                   Std.Dev.  Corr
+ participant   Intercept                0.0381  
+               condition[T.Target]      0.0561  -0.52
+ Residual                               0.1227
+
+Fixed effects:
+                                            Estimate  Std. Error    t value
+Intercept                                  -0.028742    0.004658  -6.170935
+condition[T.Target]                         0.064897    0.006882   9.429580
+centred_ns(time, 3)[1]                     -0.063601    0.000910 -69.896002
+centred_ns(time, 3)[2]                     -0.060434    0.001832 -32.990154
+centred_ns(time, 3)[3]                     -0.044782    0.000745 -60.077664
+condition[T.Target]:centred_ns(time, 3)[1]  0.151380    0.002029  74.623688
+condition[T.Target]:centred_ns(time, 3)[2]  0.112029    0.004084  27.431338
+condition[T.Target]:centred_ns(time, 3)[3]  0.086123    0.001662  51.825250
+n = 401263
+(0.3 s)
+```
+
+### Diagnostics
+
+Consecutive samples are almost perfectly correlated, so the 401,263 samples
+carry far less information than Wald tests assume:
+
+```python
+diag_acf(m2, series="trial", time="time")
+```
+
+```
+Residual autocorrelation within series (5989 series, median length 67)
+
+AR(1) coefficient: 0.959 (corrected for short-series bias; raw lag-1 mean 0.951)
+
+ lag    acf  lower  upper
+   1  0.951  0.918  0.979
+   2  0.863  0.772  0.940
+   3  0.749  0.583  0.890
+   4  0.627  0.384  0.835
+   5  0.510  0.201  0.778
+   6  0.406  0.045  0.717
+   ...
+```
+
+The spline captures the time course; a model with a constant condition
+effect does not (systematic residuals over time):
+
+```python
+diag_timecourse(m2, time="time", by="condition", cluster="participant")
+m_const = lmer("y ~ condition + (1 + condition | participant)", d)
+diag_timecourse(m_const, time="time", by="condition", cluster="participant")
+```
+
+```
+Spline model:
 Mean residual over time
 
-  A: max |mean residual| = 0.11 SD; max |z| = 2.30
-  B: max |mean residual| = 0.07 SD; max |z| = 2.56
+  Distractor: max |mean residual| = 0.06 SD; max |z| = 1.31
+  Target: max |mean residual| = 0.08 SD; max |z| = 1.82
 
-Bonferroni threshold |z| = 3.48: no systematic misfit
+Bonferroni threshold |z| = 3.34: no systematic misfit
+
+Constant-effect model:
+Mean residual over time
+
+  Distractor: max |mean residual| = 0.24 SD; max |z| = 7.85
+  Target: max |mean residual| = 0.29 SD; max |z| = 5.85
+
+Bonferroni threshold |z| = 3.34: MISFIT
 ```
 
-## 4. Permutation tests
+### Condition by time interaction
 
-The condition-by-time interaction is tested by sign-flipping the condition
-labels of each participant's trials, with the residuals of the model without
-the interaction (Freedman-Lane). `n_jobs=-1` uses all cores.
+The Wald chi-square treats the samples as almost independent. The
+permutation test refits the model to data in which the residuals of the
+model without the interaction are sign-flipped by participant
+(Freedman-Lane):
 
 ```python
-res = perm_test(m, "cond:centred_ns(time, 4)", unit="trial",
-                exchange=exch_signflip("participant"), B=999, seed=1, n_jobs=-1)
-print(res)
+perm_test(m2, "condition:centred_ns(time, 3)", unit="trial",
+          exchange=signflip, B=4999, seed=1, n_jobs=-1)
 ```
 
 ```
-Permutation test for `cond:centred_ns(time, 4)` (4 coefficients)
+Wald chi-square(3) = 9208.2, p = 0.0e+00
+Permutation test for `condition:centred_ns(time, 3)` (3 coefficients)
 
 Method:    Freedman-Lane residual permutation
-Exchange:  labels of `trial` swapped (sign-flipped) by `participant` (400 units in 20 blocks)
-Statistic: chi2(4) = 68.709
-p-value:   = 0.007
-Resamples: 999 of 999 permutations used
+Exchange:  labels of `trial` swapped (sign-flipped) by `participant` (5989 units in 67 blocks)
+Statistic: chi2(3) = 9208.174
+p-value:   < 0.001
+Resamples: 4999 of 4999 permutations used
+(252 s)
 ```
 
-A Wald chi-square of 68.7 on 4 degrees of freedom would give a p-value of
-about 1e-14; the permutation test, which respects the dependence within
-trials, gives p = 0.007.
+The effect is large enough that both tests reject; with 4999 permutations
+the smallest attainable p-value is 1/5000 = 0.0002. The paper shows designs
+in which they disagree, such as the interaction of cohort, condition and
+time, where Wald tests give p < 0.001 and the permutation test p = 0.91.
 
-With `sequential=10` the test stops as soon as 10 permuted statistics are as
-extreme as the observed one (Besag & Clifford, 1991): a clearly
-non-significant term needs a few dozen refits instead of all of them.
+## Comparison with the R package
 
-```python
-res2 = perm_test(m, "cond", unit="trial", exchange=exch_signflip("participant"),
-                 B=999, seed=1, n_jobs=-1, sequential=10)
-print(res2)
-```
+The same analysis with the R package (Martínez-Flores & Supèr, 2026):
 
-```
-Permutation test for `cond`
+| | R | Python |
+|---|---|---|
+| Target - Distractor, trial means | 0.0634 | 0.0634 |
+| Wald p, model with random slopes | 1.36e-20 | 1.36e-20 |
+| Permutation p (B = 4999) | 0.0002 | < 0.001 (0.0002) |
+| BCa interval | [0.0507, 0.0776] | [0.0506, 0.0773] |
+| Expanded percentile interval | [0.0500, 0.0776] | [0.0499, 0.0774] |
+| AR(1), corrected / raw | 0.959 / 0.952 | 0.959 / 0.951 |
+| Time course, spline model | no misfit | no misfit |
+| Time course, constant effect | misfit | misfit |
+| Condition x time, permutation p | 0.0002 | < 0.001 (0.0002) |
 
-Method:    Freedman-Lane residual permutation
-Exchange:  labels of `trial` swapped (sign-flipped) by `participant` (400 units in 20 blocks)
-Statistic: t = 1.359
-p-value:   = 0.270 (two-sided)
-Resamples: 37 of 37 permutations used (stopped early after 10 exceedances; maximum 999)
-```
-
-## 5. Bootstrap confidence interval
-
-Participants are resampled with replacement; the expanded percentile
-interval corrects the undercoverage of the percentile interval with few
-clusters. The last line is the Monte Carlo error of the limits.
-
-```python
-print(boot_ci(m, cluster="participant", terms=["cond"], B=999, seed=1, n_jobs=-1))
-```
-
-```
-Bootstrap 95% confidence intervals (expanded percentile)
-
-Resampling: case bootstrap of `participant` (20 clusters)
-
-term  estimate  conf_low  conf_high
-cond    0.1009   -0.0761     0.2434
-
-Replicates: 999 of 999 used
-Monte Carlo error of the limits: up to 3.6% of the interval width
-```
-
-## 6. More
-
-* `perm_maxt()` and `perm_spec()`: family-wise error control across terms
-  and models (max-t or min-p).
-* `perm_test(..., method="relabel", covariates="age + sex")`: a
-  participant-level variable (e.g. a biomarker) and its interactions, with
-  covariates by the Smith procedure.
-* `perm_pairwise()`: all pairs of levels of a factor as one family.
-* `perm_calibrate()`: rejection rates of the permutation and Wald tests in
-  your own design.
-* `diag_loso()`, `diag_agreement()`: influence of each participant and
-  agreement with participant means.
+Point estimates and Wald tests are identical; the bootstrap limits differ in
+the fourth decimal because the random resamples differ between the two
+languages (Monte Carlo error).

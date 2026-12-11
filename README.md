@@ -39,7 +39,10 @@ perm_test(m, "cond:centred_ns(time, 4)", unit="trial",
 boot_ci(m, cluster="participant", terms=["cond"], B=4999, seed=1, n_jobs=-1)
 ```
 
-See the [tutorial](docs/tutorial.md) for the full workflow.
+See the [tutorial](docs/tutorial.md) for the full workflow with the public
+pupillometry data of the paper, where the results match the R package, and
+the [quick start](docs/quickstart.md) for a short example with simulated
+data.
 
 ## Functions
 
@@ -71,7 +74,10 @@ Monte Carlo error.
 Fitting is fast: the cross-products of the design are computed once, so each
 refit costs a factorization of the size of the random effects. With 404,000
 samples (67 participants, 90 trials, 67 samples), a model with random
-intercepts and slopes and 20 permutations runs in about 3 s.
+intercepts and slopes and 20 permutations runs in about 3 s. In the
+tutorial, the permutation test of the condition-by-time interaction in
+401,263 samples (4999 permutations, random slopes) takes about 4 minutes on
+two cores.
 
 ## Citation
 
