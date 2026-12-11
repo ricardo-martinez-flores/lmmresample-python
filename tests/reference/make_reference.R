@@ -31,3 +31,10 @@ add("nested", "y ~ cond + (1 | participant/block)", dn)
 set.seed(3); ds <- data.frame(g = rep(paste0("g", 1:10), each = 8), x = rnorm(80)); ds$y <- ds$x + rnorm(80)
 add("singular", "y ~ x + (1 | g)", ds)
 write_json(out, "reference.json", digits = NA, auto_unbox = TRUE)
+# Large number of random effects (sparse path): trials nested in participants
+set.seed(4); P <- 40; Tn <- 60; S <- 15
+dl <- data.frame(participant = rep(paste0("p", 1:P), each = Tn * S), trial = rep(paste0("t", 1:(P * Tn)), each = S), time = rep(seq(0, 1, length.out = S), P * Tn))
+dl$cond <- ifelse(as.integer(sub("t", "", dl$trial)) %% 2 == 0, -.5, .5)
+dl$y <- .3 * dl$cond + rnorm(P, sd = .7)[as.integer(factor(dl$participant))] + rnorm(P * Tn, sd = .5)[as.integer(factor(dl$trial))] + rnorm(nrow(dl))
+t0 <- Sys.time(); add("large_q", "y ~ cond * time + (1 | participant) + (1 | trial)", dl); cat("lme4 large_q:", round(as.numeric(Sys.time() - t0, units = "secs"), 2), "s\n")
+write_json(out, "reference.json", digits = NA, auto_unbox = TRUE)

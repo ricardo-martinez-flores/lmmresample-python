@@ -37,3 +37,35 @@ def test_formula_parsing():
     assert [t.expr for t in p2.random] == ["1", "0 + x"]
     with pytest.raises(ValueError):
         parse_formula("y ~ x")
+
+
+def test_sparse_path_matches_dense(monkeypatch):
+    import lmmresample.lmm as L
+
+    r = REF["crossed"]
+    d = pd.read_csv(REF_DIR / "crossed.csv")
+    dense = lmer(r["formula"], d)
+    monkeypatch.setattr(L, "DENSE_MAX_Q", 0)
+    sparse = lmer(r["formula"], d)
+    assert sparse.criterion == pytest.approx(dense.criterion, abs=1e-8)
+    assert np.allclose(sparse.beta, dense.beta, atol=1e-8)
+
+
+def test_predict_refit_and_ranef():
+    r = REF["sleep"]
+    d = pd.read_csv(REF_DIR / "sleep.csv")
+    m = lmer(r["formula"], d)
+    # predictions on the fitted data equal predictions on the same data frame
+    assert np.allclose(m.predict(), m.predict(d), atol=1e-10)
+    assert np.allclose(m.predict(include_random=False),
+                       m.predict(d, include_random=False))
+    # unseen level: fixed part only
+    new = d.iloc[:3].copy()
+    new["Subject"] = 999
+    assert np.allclose(m.predict(new), m.predict(new, include_random=False))
+    re = m.ranef()["(Days | Subject)"]
+    assert re.shape == (18, 2)
+    # refit with the same response reproduces the fit
+    m2 = m.refit(m.y)
+    assert m2.criterion == pytest.approx(m.criterion, abs=1e-8)
+    assert np.allclose(m2.beta, m.beta, atol=1e-8)

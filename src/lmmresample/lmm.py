@@ -15,6 +15,8 @@ Freedman-Lane permutation) only updates ``Z'y`` and ``X'y``.
 
 from __future__ import annotations
 
+import warnings
+
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -22,9 +24,14 @@ import pandas as pd
 import scipy.linalg as la
 import scipy.optimize as opt
 import scipy.sparse as sp
+import scipy.sparse.linalg as spla
 from formulaic import model_matrix
 
 from .formula import ParsedFormula, RandomTerm, parse_formula
+
+
+class ConvergenceWarning(UserWarning):
+    """The optimizer of the variance parameters did not converge."""
 
 
 # --------------------------------------------------------------------- design
@@ -37,6 +44,7 @@ class _Block:
     theta_offset: int
     columns: list[str]
     levels: np.ndarray
+    spec: object = field(repr=False, default=None)  # model spec of the term
 
     @property
     def n_theta(self) -> int:
@@ -128,18 +136,23 @@ def build_design(formula: str | ParsedFormula, data: pd.DataFrame) -> Design:
     mm = model_matrix(parsed.fixed, d, na_action="raise")
     X = np.asarray(mm, dtype=float)
     x_names = list(mm.columns)
-    blocks: list[_Block] = []
-    z_parts = []
-    offset = theta_offset = 0
+    terms = []
     for t in parsed.random:
-        tm = model_matrix(t.expr, d, na_action="raise")
-        Xt = np.asarray(tm, dtype=float)
-        k = Xt.shape[1]
         if t.group in d.columns:
             g = d[t.group]
         else:
             g = d[t.group.split(":")].astype(str).agg(":".join, axis=1)
         codes, levels = pd.factorize(g, sort=True)
+        terms.append((t, codes, levels))
+    # As in lme4, terms are ordered by decreasing number of levels
+    terms.sort(key=lambda x: -len(x[2]))
+    blocks: list[_Block] = []
+    z_parts = []
+    offset = theta_offset = 0
+    for t, codes, levels in terms:
+        tm = model_matrix(t.expr, d, na_action="raise")
+        Xt = np.asarray(tm, dtype=float)
+        k = Xt.shape[1]
         G = len(levels)
         # Column of row r for term column j: codes[r] * k + j (level-major)
         rr = np.repeat(np.arange(len(d)), k)
@@ -155,6 +168,7 @@ def build_design(formula: str | ParsedFormula, data: pd.DataFrame) -> Design:
                 theta_offset=theta_offset,
                 columns=list(tm.columns),
                 levels=np.asarray(levels),
+                spec=tm.model_spec,
             )
         )
         offset += G * k
@@ -172,16 +186,36 @@ def build_design(formula: str | ParsedFormula, data: pd.DataFrame) -> Design:
 
 
 # ---------------------------------------------------------- profiled deviance
+# Above this number of random effects the criterion uses sparse matrices.
+DENSE_MAX_Q = 1000
+
+
+def _cross(design: Design) -> dict:
+    """Cross-products of the design, computed once and cached."""
+    cache = getattr(design, "_cross_cache", None)
+    if cache is None:
+        Z, X = design.Z, design.X
+        ZtZ = (Z.T @ Z).tocsc()
+        cache = dict(
+            ZtZ=ZtZ,
+            ZtZ_dense=ZtZ.toarray() if design.q <= DENSE_MAX_Q else None,
+            ZtX=np.asarray(Z.T @ X),
+            XtX=X.T @ X,
+        )
+        design._cross_cache = cache
+    return cache
+
+
 class _Profile:
     """Profiled (RE)ML criterion for one design and one response."""
 
     def __init__(self, design: Design, y: np.ndarray, reml: bool = True):
         self.design = design
         self.reml = reml
-        Z, X = design.Z, design.X
-        self.ZtZ = (Z.T @ Z).toarray()
-        self.ZtX = np.asarray(Z.T @ X)
-        self.XtX = X.T @ X
+        c = _cross(design)
+        self.ZtZ, self.ZtZd, self.ZtX, self.XtX = (
+            c["ZtZ"], c["ZtZ_dense"], c["ZtX"], c["XtX"])
+        self.sparse = self.ZtZd is None
         self.set_response(y)
 
     def set_response(self, y: np.ndarray) -> None:
@@ -206,35 +240,56 @@ class _Profile:
         """Lambda' @ M."""
         return self._right(M.T, Ts).T
 
+    def _lambda_sparse(self, Ts: list[np.ndarray]) -> sp.csc_matrix:
+        return sp.block_diag(
+            [sp.kron(sp.identity(b.n_levels), sp.csc_matrix(T))
+             for b, T in zip(self.design.blocks, Ts)],
+            format="csc",
+        )
+
     def solve(self, theta: np.ndarray) -> dict:
+        """Penalized least squares solution for a given theta.
+
+        With M = Lambda' Z'Z Lambda + I, the fixed effects solve
+        (X'X - A' M^-1 A) beta = X'y - A' M^-1 a, where A = Lambda' Z'X and
+        a = Lambda' Z'y, and u = M^-1 (a - A beta).
+        """
         d = self.design
         Ts = d.templates(theta)
-        LtZtZL = self._left_t(self._right(self.ZtZ, Ts), Ts)
-        M = LtZtZL + np.eye(d.q)
-        L = la.cholesky(M, lower=True, check_finite=False)
-        LtZtX = self._left_t(self.ZtX, Ts)
-        LtZty = self._left_t(self.Zty[:, None], Ts).ravel()
-        RZX = la.solve_triangular(L, LtZtX, lower=True, check_finite=False)
-        cu = la.solve_triangular(L, LtZty, lower=True, check_finite=False)
-        RXtRX = self.XtX - RZX.T @ RZX
+        A = self._left_t(self.ZtX, Ts)
+        a = self._left_t(self.Zty[:, None], Ts).ravel()
+        rhs = np.column_stack([A, a])
+        if not self.sparse:
+            M = self._left_t(self._right(self.ZtZd, Ts), Ts) + np.eye(d.q)
+            L = la.cholesky(M, lower=True, check_finite=False)
+            ldM = 2.0 * np.sum(np.log(np.diag(L)))
+            W = la.cho_solve((L, True), rhs, check_finite=False)
+        else:
+            Lam = self._lambda_sparse(Ts)
+            M = (Lam.T @ self.ZtZ @ Lam + sp.identity(d.q, format="csc")).tocsc()
+            lu = spla.splu(M, permc_spec="MMD_AT_PLUS_A",
+                           diag_pivot_thresh=0.0, options=dict(SymmetricMode=True))
+            ldM = float(np.sum(np.log(np.abs(lu.U.diagonal()))))
+            W = lu.solve(rhs)
+        WA, Wa = W[:, :-1], W[:, -1]
+        RXtRX = self.XtX - A.T @ WA
         RX = la.cholesky(RXtRX, lower=False, check_finite=False)
         cb = la.solve_triangular(
-            RX, self.Xty - RZX.T @ cu, trans="T", lower=False, check_finite=False
+            RX, self.Xty - A.T @ Wa, trans="T", lower=False, check_finite=False
         )
         beta = la.solve_triangular(RX, cb, lower=False, check_finite=False)
-        u = la.solve_triangular(
-            L, cu - RZX @ beta, trans="T", lower=True, check_finite=False
-        )
-        pwrss = self.yty - cu @ cu - cb @ cb
-        return dict(L=L, RX=RX, beta=beta, u=u, pwrss=max(pwrss, 1e-300), Ts=Ts)
+        u = Wa - WA @ beta
+        pwrss = self.yty - a @ Wa - cb @ cb
+        return dict(ldM=ldM, RX=RX, beta=beta, u=u, pwrss=max(pwrss, 1e-300),
+                    Ts=Ts)
 
     def deviance(self, theta: np.ndarray) -> float:
         try:
             s = self.solve(theta)
-        except la.LinAlgError:
+        except (la.LinAlgError, RuntimeError, ValueError):
             return np.inf
         n, p = self.design.n, self.design.p
-        ldL = 2.0 * np.sum(np.log(np.diag(s["L"])))
+        ldL = s["ldM"]
         if self.reml:
             ldRX = 2.0 * np.sum(np.log(np.abs(np.diag(s["RX"]))))
             nmp = n - p
@@ -254,6 +309,7 @@ class LMMResult:
     vcov_beta: np.ndarray
     criterion: float  # REML criterion or deviance (-2 log-likelihood)
     u: np.ndarray = field(repr=False)
+    y: np.ndarray = field(repr=False, default=None)
     converged: bool = True
     singular: bool = False
     n_evals: int = 0
@@ -300,6 +356,50 @@ class LMMResult:
         rows.append(dict(group="Residual", term="", sd=self.sigma, variance=self.sigma**2))
         return pd.DataFrame(rows)
 
+    def ranef(self) -> dict[str, pd.DataFrame]:
+        """Conditional modes of the random effects, one table per term."""
+        out = {}
+        b_all = _lambda_u(self.design, self.design.templates(self.theta), self.u)
+        for b in self.design.blocks:
+            vals = b_all[b.offset : b.offset + b.size].reshape(b.n_levels, b.k)
+            out[b.term.label] = pd.DataFrame(vals, index=b.levels, columns=b.columns)
+        return out
+
+    def predict(self, newdata: pd.DataFrame | None = None,
+                include_random: bool = True) -> np.ndarray:
+        """Predictions for the data of the fit or for new data.
+
+        With ``include_random=True`` the conditional modes of the random
+        effects are added; levels not seen in the fit contribute zero.
+        """
+        d = self.design
+        if newdata is None:
+            eta = d.X @ self.beta
+            if include_random:
+                eta = eta + d.Z @ _lambda_u(d, d.templates(self.theta), self.u)
+            return eta
+        X = np.asarray(d.fixed_spec.get_model_matrix(newdata), dtype=float)
+        eta = X @ self.beta
+        if include_random:
+            for b, (_, tab) in zip(d.blocks, self.ranef().items()):
+                Xt = np.asarray(b.spec.get_model_matrix(newdata), dtype=float)
+                if b.term.group in newdata.columns:
+                    g = newdata[b.term.group]
+                else:
+                    g = newdata[b.term.group.split(":")].astype(str).agg(":".join, axis=1)
+                idx = pd.Index(b.levels).get_indexer(g)
+                coef = np.where(idx[:, None] >= 0, tab.to_numpy()[idx], 0.0)
+                eta = eta + np.sum(Xt * coef, axis=1)
+        return eta
+
+    def residuals(self) -> np.ndarray:
+        return self.y - self.predict()
+
+    def refit(self, y: np.ndarray) -> "LMMResult":
+        """Refit the same design to a new response, starting from this fit."""
+        return fit_design(self.design, y, reml=self.reml, start=self.theta,
+                          formula=self.formula)
+
     def wald_chi2(self, columns: list[str]) -> float:
         """Wald chi-square of a set of fixed-effect coefficients."""
         idx = [self.design.x_names.index(c) for c in columns]
@@ -343,6 +443,10 @@ def _optimize(prof: _Profile, start: np.ndarray, lower: np.ndarray):
         options=dict(xtol=1e-10, ftol=1e-14, maxfev=20000),
     )
     best = res2 if res2.fun <= res.fun else res
+    # L-BFGS-B stops with "ABNORMAL" when it starts at the optimum (e.g. a
+    # warm-started refit); convergence of either search is enough, since the
+    # second one starts where the first stopped.
+    best.success = bool(res.success or res2.success)
     return best, res.nfev + res2.nfev
 
 
@@ -366,6 +470,9 @@ def fit_design(
     RXinv = la.solve_triangular(s["RX"], np.eye(p), lower=False)
     vcov = sigma2 * RXinv @ RXinv.T
     singular = bool(np.any((lower == 0) & (theta < 1e-4)))
+    if not (best.success and np.isfinite(best.fun)):
+        warnings.warn(f"The optimizer did not converge: {best.message}",
+                      ConvergenceWarning, stacklevel=3)
     return LMMResult(
         formula=formula,
         design=design,
@@ -376,7 +483,8 @@ def fit_design(
         vcov_beta=vcov,
         criterion=float(prof.deviance(theta)),
         u=s["u"],
-        converged=bool(best.success) or np.isfinite(best.fun),
+        y=np.asarray(y, dtype=float),
+        converged=bool(best.success) and bool(np.isfinite(best.fun)),
         singular=singular,
         n_evals=nfev,
         message=str(best.message),
