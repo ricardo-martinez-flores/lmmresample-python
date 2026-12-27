@@ -50,6 +50,7 @@ def sim_blocks(
     sd_slope: float = 0,
     sd_group: float = 0,
     sd_session: float = 0,
+    effect_from_session: int = 1,
     sd_trial: float = 0.5,
     sd_residual: float = 1,
     ar1: float = 0.9,
@@ -73,7 +74,11 @@ def sim_blocks(
     ``sd_session`` is added, and the data gain a ``session`` column.
     ``sd_group > 0`` makes the group effect vary between participants of the
     second group, with mean ``effect_group`` (heterogeneous treatment
-    effects). With the default values the data are the same as before for a
+    effects). With ``effect_from_session = k`` the group-dependent effects
+    (``effect_group``, ``sd_group``, ``effect_interaction``) apply only from
+    session k on, so earlier sessions are baseline measurements (pre/post
+    trials, where the effect of interest is the group-by-session
+    interaction). With the default values the data are the same as before for a
     given seed, and turning either option on leaves the other components of
     the data unchanged.
     """
@@ -91,6 +96,9 @@ def sim_blocks(
     if min(sd_participant, sd_slope, sd_group, sd_session, sd_trial, sd_residual) < 0:
         raise ValueError("Standard deviations must be non-negative.")
     n_s = int(n_sessions)
+    if int(effect_from_session) != effect_from_session or not 1 <= effect_from_session <= n_s:
+        raise ValueError("`effect_from_session` must be a whole number between 1 and "
+                         "`n_sessions`.")
     rng = np.random.default_rng(seed)
     has_cond = design in ("within", "mixed")
     has_group = design in ("between", "mixed")
@@ -135,8 +143,10 @@ def sim_blocks(
             if not is_start[i]:
                 u[i] = ar1_trials * u[i - 1] + innov * u[i]
     u = sd_trial * u
-    trial_mean = effect_group * group01[trial_p] + b0[trial_p] + u
-    trial_effect = (effect_condition * cond01 + effect_interaction * cond01 * group01[trial_p]
+    # Group-dependent effects are present only from effect_from_session on
+    treated = group01[trial_p] * (trial_s >= effect_from_session - 1)
+    trial_mean = effect_group * treated + b0[trial_p] + u
+    trial_effect = (effect_condition * cond01 + effect_interaction * cond01 * treated
                     + b1[trial_p] * cond01)
     time = np.arange(n_t) / sampling_rate
     curve = _response_curve(n_t)
@@ -147,8 +157,8 @@ def sim_blocks(
         v = rng.normal(0, sd_session, n_p * n_s)
         trial_mean = trial_mean + v[trial_p * n_s + trial_s]
     if has_group and sd_group > 0:
-        d = rng.normal(0, sd_group, n_p) * group01
-        trial_mean = trial_mean + d[trial_p]
+        d = rng.normal(0, sd_group, n_p)
+        trial_mean = trial_mean + d[trial_p] * treated
     y = (resid + curve[:, None] + trial_mean[None, :]
          + trial_effect[None, :] * weight[:, None]).T.ravel()
     row_trial = np.repeat(np.arange(n_tr), n_t)

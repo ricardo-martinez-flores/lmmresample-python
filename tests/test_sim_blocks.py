@@ -55,3 +55,27 @@ def test_ignored_arguments_warn():
         sim_blocks("within", sd_group=1, n_participants=4, n_trials=2, n_time=2, seed=1)
     with pytest.warns(UserWarning, match="sd_session"):
         sim_blocks("within", sd_session=1, n_participants=4, n_trials=2, n_time=2, seed=1)
+
+
+def test_effect_from_session_baseline():
+    kw = dict(level="trial", n_participants=8, n_sessions=3, n_trials=4, n_time=5,
+              sd_session=0.3, seed=6)
+    eff = dict(effect_group=2, sd_group=1, effect_interaction=1)
+    a = sim_blocks("mixed", **kw, **eff)
+    b = sim_blocks("mixed", effect_from_session=2, **kw, **eff)
+    n0 = sim_blocks("mixed", **kw)
+    s1 = (b["session"] == "s1").to_numpy()
+    assert np.allclose(b["y"][s1], n0["y"][s1])
+    assert np.allclose(b["y"][~s1], a["y"][~s1])
+    assert np.array_equal(a["y"], sim_blocks("mixed", effect_from_session=1, **kw, **eff)["y"])
+    with pytest.raises(ValueError, match="effect_from_session"):
+        sim_blocks("mixed", effect_from_session=4, **kw)
+
+
+def test_pre_post_recovered():
+    d = sim_blocks("between", level="participant", n_participants=400, n_sessions=2,
+                   n_trials=4, n_time=5, effect_group=0.5, effect_from_session=2, seed=7)
+    m = d.groupby(["group", "session"], observed=True)["y"].mean()
+    assert m["treatment", "s1"] - m["control", "s1"] == pytest.approx(0, abs=0.25)
+    did = (m["treatment", "s2"] - m["treatment", "s1"]) - (m["control", "s2"] - m["control", "s1"])
+    assert did == pytest.approx(0.5, abs=0.15)
