@@ -125,3 +125,61 @@ def test_statfun_errors(tc):
     with pytest.raises(ValueError, match="mutually exclusive"):
         perm_test(m, "condition:time", "trial", exch_signflip("participant"),
                   coef="x", statfun=broken)
+
+
+# --------------------------------------------------------------- boot_ci
+from lmmresample import boot_ci, sim_blocks  # noqa: E402
+
+
+def coef_value(fit, name):
+    return fit.beta[fit.design.x_names.index(name)]
+
+
+def two_values(fit):
+    return {"slope": coef_value(fit, "condition[T.B]"), "double": 2 * coef_value(fit, "condition[T.B]")}
+
+
+@pytest.fixture(scope="module")
+def boot_model():
+    d = sim_blocks("within", level="trial", n_participants=10, n_trials=6,
+                   effect_condition=0.5, seed=8)
+    return lmer("y ~ condition + (1 | participant)", d)
+
+
+@pytest.mark.parametrize("resample", ["case", "wild"])
+def test_boot_statfun_reproduces_coefficients(boot_model, resample):
+    m = boot_model
+    a = boot_ci(m, "participant", resample=resample, terms=["condition[T.B]"], B=40, seed=3)
+    b = boot_ci(m, "participant", resample=resample, B=40, seed=3,
+                statfun=functools.partial(coef_value, name="condition[T.B]"))
+    assert np.allclose(a.boot[:, 0], b.boot[:, 0], equal_nan=True)
+    assert b.intervals["term"].tolist() == ["coef_value"]
+    assert np.allclose(a.intervals[["conf_low", "conf_high"]].to_numpy(),
+                       b.intervals[["conf_low", "conf_high"]].to_numpy())
+
+
+def test_boot_statfun_named_values_bca_and_parallel(boot_model):
+    m = boot_model
+    r = boot_ci(m, "participant", ci="bca", B=30, seed=1, statfun=two_values)
+    assert r.intervals["term"].tolist() == ["slope", "double"]
+    iv = r.intervals.set_index("term")
+    assert np.isclose(iv.loc["double", "conf_low"], 2 * iv.loc["slope", "conf_low"])
+    p = boot_ci(m, "participant", B=30, seed=1, statfun=two_values, n_jobs=2)
+    s = boot_ci(m, "participant", B=30, seed=1, statfun=two_values)
+    assert np.allclose(p.boot, s.boot)
+
+
+def test_boot_statfun_uses_refit_data(boot_model):
+    m = boot_model
+
+    def n_clusters(fit):
+        return float(fit.data["participant"].nunique())
+    r = boot_ci(m, "participant", B=10, seed=1, statfun=n_clusters, ci="percentile")
+    assert np.all(r.boot[:, 0] == 10)
+
+
+def test_boot_statfun_errors(boot_model):
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        boot_ci(boot_model, "participant", terms=["condition[T.B]"], statfun=two_values, B=5)
+    with pytest.raises(ValueError, match="failed on the fitted model"):
+        boot_ci(boot_model, "participant", statfun=broken, B=5)

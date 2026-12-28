@@ -139,14 +139,33 @@ class _WildResampler:
         return self.xb + draws[self.cl, b] * self.e
 
 
-def _estimates(fit, terms):
+def _statfun_values(statfun, fit):
+    """Values of a user statistic: (names or None, values)."""
+    v = statfun(fit)
+    if isinstance(v, dict):
+        v = pd.Series(v)
+    if isinstance(v, pd.Series):
+        return [str(k) for k in v.index], v.to_numpy(dtype=float)
+    arr = np.atleast_1d(np.asarray(v, dtype=float))
+    if arr.ndim != 1 or len(arr) == 0:
+        raise ValueError("`statfun` must return a number or a 1-D set of numbers.")
+    return None, arr
+
+
+def _estimates(fit, terms, statfun=None):
     if fit is None:
         return np.full(len(terms), np.nan)
+    if statfun is not None:
+        try:
+            _, v = _statfun_values(statfun, fit)
+        except Exception:  # noqa: BLE001
+            return np.full(len(terms), np.nan)
+        return v if len(v) == len(terms) else np.full(len(terms), np.nan)
     idx = [fit.design.x_names.index(t) for t in terms]
     return fit.beta[idx]
 
 
-def _boot_chunk(model, resampler, kind, draws, idx, terms):
+def _boot_chunk(model, resampler, kind, draws, idx, terms, statfun=None):
     out = np.full((len(idx), len(terms)), np.nan)
     status = []
     for i, b in enumerate(idx):
@@ -157,29 +176,34 @@ def _boot_chunk(model, resampler, kind, draws, idx, terms):
                     fit = lmer(model.formula, resampler.build(draws, b),
                                reml=model.reml, start=model.theta)
                 else:
-                    fit = fit_design(model.design, resampler.response(draws, b),
-                                     reml=model.reml, start=model.theta, warn=False)
-            out[i] = _estimates(fit, terms)
+                    y = resampler.response(draws, b)
+                    fit = fit_design(model.design, y, reml=model.reml,
+                                     start=model.theta, warn=False)
+                    if statfun is not None:  # the refit with its data
+                        fit.data = model.data.assign(
+                            **{model.design.parsed.response: y})
+            out[i] = _estimates(fit, terms, statfun)
             status.append("ok" if fit.converged else "nonconverged")
         except Exception:  # noqa: BLE001
             status.append("failed")
     return out, status
 
 
-def _run(model, resampler, kind, draws, idx, terms, n_jobs):
+def _run(model, resampler, kind, draws, idx, terms, n_jobs, statfun=None):
     idx = np.asarray(idx)
     if n_jobs == 1 or len(idx) < 2:
-        return _boot_chunk(model, resampler, kind, draws, idx, terms)
+        return _boot_chunk(model, resampler, kind, draws, idx, terms, statfun)
     from joblib import Parallel, delayed
 
     n = os.cpu_count() if n_jobs in (-1, None) else n_jobs
     chunks = [c for c in np.array_split(idx, 4 * n) if len(c)]
-    res = Parallel(n_jobs=n)(delayed(_boot_chunk)(model, resampler, kind, draws, c, terms)
+    res = Parallel(n_jobs=n)(delayed(_boot_chunk)(model, resampler, kind, draws, c, terms,
+                                                  statfun)
                              for c in chunks)
     return np.vstack([r[0] for r in res]), [s for r in res for s in r[1]]
 
 
-def _jackknife(model, data, cluster, terms, n_jobs=1):
+def _jackknife(model, data, cluster, terms, n_jobs=1, statfun=None):
     ids = pd.unique(data[cluster].astype(str))
     if len(ids) < 3:
         raise ValueError(f"At least 3 levels of `{cluster}` are needed.")
@@ -190,7 +214,7 @@ def _jackknife(model, data, cluster, terms, n_jobs=1):
             try:
                 fit = lmer(model.formula, data[data[cluster].astype(str) != i],
                            reml=model.reml, start=model.theta)
-                return _estimates(fit, terms)
+                return _estimates(fit, terms, statfun)
             except Exception:  # noqa: BLE001
                 return np.full(len(terms), np.nan)
 
@@ -304,12 +328,28 @@ def boot_ci(
     B: int = 4999,
     seed: int | None = None,
     mc_tol: float | None = None,
+    statfun=None,
     n_jobs: int = 1,
     draws: np.ndarray | None = None,
 ) -> BootResult:
     """Cluster bootstrap confidence intervals for fixed effects.
 
-    Parameters mirror ``boot_ci()`` in the R package. ``draws`` (advanced)
+    Parameters mirror ``boot_ci()`` in the R package.
+
+    ``statfun`` (optional) gives intervals for any quantity computed from
+    the fitted model instead of its coefficients, such as the latency or
+    onset of an effect read from the predicted curves: a function taking a
+    fitted model (:class:`LMMResult`) and returning a number, or several as
+    a dict, a :class:`pandas.Series` (named) or an array. It is applied to
+    the model and to every bootstrap refit, which carries its data
+    (``fit.data``), so ``fit.predict()`` and the data columns can be used.
+    Refits for which it fails are excluded. Statistics that change in steps,
+    such as an onset read from a time grid, are better served by the
+    percentile or expanded intervals than by BCa. With ``n_jobs > 1``,
+    define it at module level (with :func:`functools.partial` for extra
+    arguments) rather than as a lambda typed in an interactive session.
+
+    ``draws`` (advanced)
     gives the resamples as a matrix with one column per replicate: indices
     of the clusters drawn (case) or their signs (wild), 0-based, clusters in
     order of first appearance.
@@ -331,9 +371,26 @@ def boot_ci(
     stratum_of = _strata(data, cluster, strata)
     n_strata = 1 if stratum_of is None or resample == "wild" else len(set(stratum_of))
     nested = _nested_grouping(model, data, cluster)
-    if terms is None:
+    if statfun is not None:
+        if not callable(statfun):
+            raise ValueError("`statfun` must be a function of a fitted model.")
+        if terms is not None:
+            raise ValueError("`terms` and `statfun` are mutually exclusive.")
+        try:
+            names, values = _statfun_values(statfun, model)
+        except Exception as e:  # noqa: BLE001
+            raise ValueError(f"`statfun` failed on the fitted model: {e}") from e
+        if np.isnan(values).any():
+            raise ValueError("`statfun` returned NaN for the fitted model.")
+        if names is None:
+            from .perm import _statfun_label
+            lab = _statfun_label(statfun)
+            names = [lab] if len(values) == 1 else [f"{lab}[{i}]" for i in range(len(values))]
+        terms = names
+    elif terms is None:
         terms = _default_terms(model, [cluster] + nested)
-    missing = [t for t in terms if t not in model.design.x_names]
+    missing = ([] if statfun is not None else
+               [t for t in terms if t not in model.design.x_names])
     if missing:
         raise ValueError(f"{missing} are not fixed-effect coefficients; available: "
                          f"{model.design.x_names}.")
@@ -341,20 +398,21 @@ def boot_ci(
                  else _WildResampler(model, data, cluster))
     draws = resampler.draw(B, np.random.default_rng(seed)) if draws is None else np.asarray(draws)
     B = draws.shape[1]
-    est = pd.Series(_estimates(model, terms), index=terms)
-    jack = _jackknife(model, data, cluster, terms) if ci == "bca" else None
+    est = pd.Series(_estimates(model, terms, statfun), index=terms)
+    jack = _jackknife(model, data, cluster, terms, statfun=statfun) if ci == "bca" else None
     res = BootResult(intervals=pd.DataFrame(), boot=np.empty((0, len(terms))),
                      estimate=est, jackknife=jack, resample=resample, ci=ci,
                      level=level, cluster=cluster, n_clusters=n_clusters,
                      n_strata=n_strata, B=B, mc_tol=mc_tol, seed=seed)
     if mc_tol is None:
-        boot, status = _run(model, resampler, resample, draws, range(B), terms, n_jobs)
+        boot, status = _run(model, resampler, resample, draws, range(B), terms, n_jobs,
+                            statfun)
     else:
         boot, status, done = np.empty((0, len(terms))), [], 0
         while done < B:
             size = min(B, 1000) if done == 0 else 500
             idx = range(done, min(B, done + size))
-            bb, ss = _run(model, resampler, resample, draws, idx, terms, n_jobs)
+            bb, ss = _run(model, resampler, resample, draws, idx, terms, n_jobs, statfun)
             boot, status, done = np.vstack([boot, bb]), status + ss, idx[-1] + 1
             res.boot = boot
             mc = mc_error(boot, terms, _probs(res, ci, level))
@@ -364,8 +422,10 @@ def boot_ci(
     boot = np.where(ok[:, None], boot, np.nan)
     used = ~np.isnan(boot).any(axis=1)
     if (~used).sum() / len(used) > 0.05:
-        warnings.warn(f"{(~used).sum()} of {len(used)} bootstrap refits failed or "
-                      "did not converge and were excluded.", stacklevel=2)
+        why = ("failed, did not converge or gave no value of `statfun`"
+               if statfun is not None else "failed or did not converge")
+        warnings.warn(f"{(~used).sum()} of {len(used)} bootstrap refits {why} and "
+                      "were excluded.", stacklevel=2)
     res.boot = boot
     res.B_run = len(used)
     res.B_used = int(used.sum())
