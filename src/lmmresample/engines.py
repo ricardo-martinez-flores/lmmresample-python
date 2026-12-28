@@ -76,10 +76,14 @@ class RelabelEngine:
         newdata[self.variable] = newvals
         return newdata
 
-    def refit(self, draws: np.ndarray, b: int) -> LMMResult:
+    def refit(self, draws: np.ndarray, b: int, with_data: bool = False) -> LMMResult:
         m = self.model
-        design = m.design.with_fixed_data(self.make_data(draws, b))
-        return fit_design(design, m.y, reml=m.reml, start=m.theta, warn=False)
+        data = self.make_data(draws, b)
+        design = m.design.with_fixed_data(data)
+        fit = fit_design(design, m.y, reml=m.reml, start=m.theta, warn=False)
+        if with_data:  # for custom statistics computed from the refit
+            fit.data = data
+        return fit
 
 
 class FreedmanLaneEngine:
@@ -167,7 +171,10 @@ class FreedmanLaneEngine:
             e = self.resid_r[self.ord[self.offsets[source] + self.pos]]
         return self.fitted_r + e
 
-    def refit(self, draws: np.ndarray, b: int) -> LMMResult:
+    def refit(self, draws: np.ndarray, b: int, with_data: bool = False) -> LMMResult:
         m = self.model
-        return fit_design(m.design, self.make_response(draws, b), reml=m.reml,
-                          start=m.theta, warn=False)
+        y = self.make_response(draws, b)
+        fit = fit_design(m.design, y, reml=m.reml, start=m.theta, warn=False)
+        if with_data:  # for custom statistics computed from the refit
+            fit.data = m.data.assign(**{m.design.parsed.response: y})
+        return fit

@@ -20,10 +20,13 @@ class ConfoundingWarning(UserWarning):
 
 
 # ------------------------------------------------------------------ statistics
-def statistic(fit: LMMResult | None, coefs: list[str], type_: str) -> float:
+def statistic(fit: LMMResult | None, coefs: list[str], type_: str,
+              statfun=None) -> float:
     if fit is None:
         return np.nan
     try:
+        if type_ == "custom":
+            return float(statfun(fit))
         if type_ == "chi2":
             return fit.wald_chi2(coefs)
         i = fit.design.x_names.index(coefs[0])
@@ -176,31 +179,47 @@ def check_unit_confounds(model: LMMResult, variable: str, unit: str) -> None:
 
 
 # ---------------------------------------------------------------- execution
-def _refit_chunk(engine, draws, idx, coefs, type_):
+def _statfun_label(statfun) -> str:
+    f = getattr(statfun, "func", statfun)  # functools.partial
+    name = getattr(f, "__name__", "statfun")
+    return "statfun" if name == "<lambda>" else name
+
+
+def _check_statfun(statfun, coef):
+    if statfun is None:
+        return
+    if not callable(statfun):
+        raise ValueError("`statfun` must be a function of a fitted model "
+                         "returning a number.")
+    if coef is not None:
+        raise ValueError("`coef` and `statfun` are mutually exclusive.")
+
+
+def _refit_chunk(engine, draws, idx, coefs, type_, statfun=None):
     out = np.full(len(idx), np.nan)
     status = []
     for j, b in enumerate(idx):
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                fit = engine.refit(draws, b)
-            out[j] = statistic(fit, coefs, type_)
+                fit = engine.refit(draws, b, with_data=statfun is not None)
+            out[j] = statistic(fit, coefs, type_, statfun)
             status.append("ok" if fit.converged else "nonconverged")
         except Exception:  # noqa: BLE001
             status.append("failed")
     return out, status
 
 
-def run_refits(engine, draws, idx, coefs, type_, n_jobs=1):
+def run_refits(engine, draws, idx, coefs, type_, n_jobs=1, statfun=None):
     idx = np.asarray(idx)
     if n_jobs == 1 or len(idx) < 2:
-        return _refit_chunk(engine, draws, idx, coefs, type_)
+        return _refit_chunk(engine, draws, idx, coefs, type_, statfun)
     from joblib import Parallel, delayed
 
     n = os.cpu_count() if n_jobs in (-1, None) else n_jobs
     chunks = [c for c in np.array_split(idx, max(1, 4 * n)) if len(c)]
     res = Parallel(n_jobs=n)(
-        delayed(_refit_chunk)(engine, draws, c, coefs, type_) for c in chunks
+        delayed(_refit_chunk)(engine, draws, c, coefs, type_, statfun) for c in chunks
     )
     stats = np.concatenate([r[0] for r in res])
     status = [s for r in res for s in r[1]]
@@ -234,9 +253,11 @@ class PermResult:
     seed: int | None = None
 
     def __repr__(self) -> str:
-        name = "chi2" if self.stat_type == "chi2" else "t"
+        name = {"chi2": "chi2", "custom": self.coefs[0]}.get(self.stat_type, "t")
         lines = [f"Permutation test for `{self.term}`"
-                 + (f" ({len(self.coefs)} coefficients)" if len(self.coefs) > 1 else ""),
+                 + (f" (custom statistic `{self.coefs[0]}`)" if self.stat_type == "custom"
+                    else f" ({len(self.coefs)} coefficients)" if len(self.coefs) > 1
+                    else ""),
                  "",
                  f"Method:    {'Relabelling' if self.method == 'relabel' else 'Freedman-Lane residual permutation'}"]
         if self.method == "relabel" and self.variable and self.variable != self.term:
@@ -271,12 +292,30 @@ def perm_test(
     variable: str | None = None,
     covariates=None,
     sequential: int | None = None,
+    statfun=None,
     n_jobs: int = 1,
     draws: np.ndarray | None = None,
 ) -> PermResult:
     """Permutation test of a fixed-effect term.
 
-    Parameters mirror ``perm_test()`` in the R package. ``draws`` (advanced)
+    Parameters mirror ``perm_test()`` in the R package.
+
+    ``statfun`` (optional) replaces the Wald statistic of ``term`` by any
+    number computed from a fitted model, such as the latency or onset of an
+    effect read from predicted curves: a function taking the fitted model
+    (:class:`LMMResult`) and returning a float. The null hypothesis is still
+    that of ``term`` (Freedman-Lane builds the reduced model without it;
+    relabelling permutes its unit-level variable); only the statistic read
+    from each refit changes. ``alternative`` applies to the value returned.
+    Each refit passed to it carries its data (``fit.data``: the relabelled
+    data, or the permuted response under Freedman-Lane), so it can use
+    ``fit.predict()`` and the columns of the data as with the original
+    model. Refits for which it fails or returns NaN are excluded. With
+    ``n_jobs > 1`` it is sent to worker processes: define it at module level
+    (with :func:`functools.partial` for extra arguments) rather than as a
+    lambda typed in an interactive session.
+
+    ``draws`` (advanced)
     gives the permutations as a matrix with one column per resample: value
     codes of the units for relabelling, source units for Freedman-Lane, or
     signs of the blocks for sign-flipping (0-based, units, blocks and values
@@ -293,8 +332,12 @@ def perm_test(
     if model.data is None:
         raise ValueError("The model must be fitted with lmer() so that its data "
                          "are available.")
+    _check_statfun(statfun, coef)
     test = resolve_test(model, term, coef, method, variable=variable, unit=unit,
                         covariates=covariates)
+    if statfun is not None:
+        test = ResolvedTest(method=test.method, variable=test.variable,
+                            coefs=[_statfun_label(statfun)], type="custom")
     if test.type == "chi2" and alternative != "two-sided":
         raise ValueError("One-sided alternatives are only available for terms "
                          "with a single coefficient.")
@@ -309,7 +352,7 @@ def perm_test(
     else:
         engine = FreedmanLaneEngine(model, term, unit, exchange, time=time)
     _check_space(engine.space, B, exchange, unit)
-    observed = statistic(model, test.coefs, test.type)
+    observed = statistic(model, test.coefs, test.type, statfun)
     if np.isnan(observed):
         raise ValueError("The observed statistic is not available.")
     if draws is None:
@@ -321,7 +364,7 @@ def perm_test(
 
     if sequential is None:
         null, status = run_refits(engine, draws, range(B), test.coefs, test.type,
-                                  n_jobs)
+                                  n_jobs, statfun)
         stopped = False
     else:
         batch = max(100, 10 * (os.cpu_count() if n_jobs in (-1, None) else n_jobs))
@@ -331,7 +374,8 @@ def perm_test(
         done = 0
         while done < B:
             idx = range(done, min(B, done + batch))
-            s, st = run_refits(engine, draws, idx, test.coefs, test.type, n_jobs)
+            s, st = run_refits(engine, draws, idx, test.coefs, test.type, n_jobs,
+                               statfun)
             null = np.concatenate([null, s])
             status += st
             done = idx[-1] + 1
@@ -346,8 +390,10 @@ def perm_test(
     null_used = np.where(used, null, np.nan)
     B_run = len(null)
     if (B_run - used.sum()) / B_run > 0.05:
-        warnings.warn(f"{B_run - used.sum()} of {B_run} refits failed or did not "
-                      "converge and were excluded.", stacklevel=2)
+        why = ("failed, did not converge or gave no value of `statfun`"
+               if statfun is not None else "failed or did not converge")
+        warnings.warn(f"{B_run - used.sum()} of {B_run} refits {why} and were "
+                      "excluded.", stacklevel=2)
     p = sequential / used.sum() if stopped else perm_pvalue(observed, null_used, p_alt)
     return PermResult(
         term=term, coefs=test.coefs, method=test.method, variable=test.variable,

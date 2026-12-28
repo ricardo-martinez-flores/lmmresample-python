@@ -14,6 +14,8 @@ from .exchange import Exchange
 from .lmm import LMMResult
 from .perm import (
     _check_space,
+    _check_statfun,
+    _statfun_label,
     check_unit_confounds,
     perm_pvalue,
     resolve_test,
@@ -31,25 +33,38 @@ class PermSpec:
     variable: str | None = None
     covariates: object = None
     family: bool = True
+    statfun: object = None  # Callable[[LMMResult], float] | None
 
 
 def perm_spec(model: LMMResult, term: str | list[str], coef=None, variable=None,
-              covariates=None, family: bool = True) -> PermSpec:
+              covariates=None, family: bool = True, statfun=None) -> PermSpec:
     """Tests of one or more terms of a model, for :func:`perm_maxt`.
 
     With relabelling, all terms of a specification share one refit per
     permutation. ``family=False`` runs the tests with the same permutations
     but leaves them out of the family-wise correction.
+
+    ``statfun`` replaces the Wald statistic by any number computed from the
+    fitted model (see :func:`perm_test`); the null hypothesis is still that
+    of ``term``. It needs a single term. :func:`perm_maxt` uses its absolute
+    value, so the test is two-sided, and families that include it are
+    combined by min-p, which ranks each test against its own null
+    distribution and needs no standardisation. To test the same term with
+    its Wald statistic and with ``statfun`` in one family, give two
+    specifications; all tests use the same permutations.
     """
     terms = [term] if isinstance(term, str) else list(term)
     if not terms or len(set(terms)) != len(terms):
         raise ValueError("`term` must be one or more distinct term labels.")
     if coef is not None and len(terms) > 1:
         raise ValueError("`coef` can only be given with a single term.")
+    _check_statfun(statfun, coef)
+    if statfun is not None and len(terms) > 1:
+        raise ValueError("`statfun` can only be given with a single term.")
     for t in terms:
         term_info(model, t)
     return PermSpec(model=model, terms=terms, coef=coef, variable=variable,
-                    covariates=covariates, family=family)
+                    covariates=covariates, family=family, statfun=statfun)
 
 
 # ------------------------------------------------------------- adjustments
@@ -107,12 +122,14 @@ def _maxt_chunk(groups, idx):
             try:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    fit = g["engine"].refit(g["draws"], b)
+                    fit = g["engine"].refit(
+                        g["draws"], b,
+                        with_data=any(sf is not None for sf in g["statfuns"]))
                 st = "ok" if fit.converged else "nonconverged"
             except Exception:  # noqa: BLE001
                 fit, st = None, "failed"
-            for coefs, type_ in zip(g["coefs"], g["types"]):
-                v = statistic(fit, coefs, type_)
+            for coefs, type_, sf in zip(g["coefs"], g["types"], g["statfuns"]):
+                v = statistic(fit, coefs, type_, sf)
                 out[i, col] = v
                 status[i, col] = st if not np.isnan(v) or st != "ok" else "failed"
                 col += 1
@@ -199,7 +216,10 @@ def perm_maxt(
     if method == "auto" and len({r.method for r in resolved}) > 1:
         resolved = resolve_all("freedman-lane")
     resampling = resolved[0].method
-    types = [r.type for r in resolved]
+    statfuns = [specs[t["spec"]].statfun for t in tests]
+    types = ["custom" if sf is not None else r.type for sf, r in zip(statfuns, resolved)]
+    labels = [[_statfun_label(sf)] if sf is not None else r.coefs
+              for sf, r in zip(statfuns, resolved)]
     in_family = np.array([specs[t["spec"]].family for t in tests])
     if not in_family.any():
         raise ValueError("At least one specification must be in the family.")
@@ -207,7 +227,8 @@ def perm_maxt(
         combine = "max-t" if all(types[i] == "t" for i in np.flatnonzero(in_family)) else "min-p"
     if combine == "max-t" and any(types[i] != "t" for i in np.flatnonzero(in_family)):
         raise ValueError("With combine='max-t' every tested term must have a "
-                         "single coefficient; use combine='min-p'.")
+                         "single coefficient and no custom statistic; use "
+                         "combine='min-p'.")
     if resampling == "relabel":
         variables = {r.variable for r in resolved}
         if len(variables) > 1:
@@ -239,8 +260,9 @@ def perm_maxt(
         else:
             eng = FreedmanLaneEngine(m, tests[idx[0]]["term"], unit, exchange, time=time)
         groups.append(dict(tests=idx, engine=eng, model=m,
-                           coefs=[resolved[i].coefs for i in idx],
-                           types=[resolved[i].type for i in idx]))
+                           coefs=[labels[i] for i in idx],
+                           types=[types[i] for i in idx],
+                           statfuns=[statfuns[i] for i in idx]))
     ref = groups[0]["engine"]
     _check_space(ref.space, B, exchange, unit)
     for g in groups[1:]:
@@ -257,8 +279,9 @@ def perm_maxt(
 
     observed = np.empty(len(tests))
     for g in groups:
-        for i, coefs, type_ in zip(g["tests"], g["coefs"], g["types"]):
-            v = statistic(g["model"], coefs, type_)
+        for i, coefs, type_, sf in zip(g["tests"], g["coefs"], g["types"],
+                                       g["statfuns"]):
+            v = statistic(g["model"], coefs, type_, sf)
             observed[i] = v if type_ == "chi2" else abs(v)
     if np.isnan(observed).any():
         raise ValueError("The observed statistic is not available for some tests.")
@@ -269,7 +292,7 @@ def perm_maxt(
         g["draws"] = ref_draws if g is groups[0] else g["engine"].translate(ref_draws, ref)
     order = [i for g in groups for i in g["tests"]]
     work = [dict(engine=g["engine"], draws=g["draws"], coefs=g["coefs"],
-                 types=g["types"]) for g in groups]
+                 types=g["types"], statfuns=g["statfuns"]) for g in groups]
     if n_jobs == 1 or B < 2:
         stats, status = _maxt_chunk(work, range(B))
     else:
@@ -300,8 +323,10 @@ def perm_maxt(
     results = pd.DataFrame(dict(
         test=[t["label"] for t in tests],
         term=[t["term"] for t in tests],
-        coef=[", ".join(r.coefs) for r in resolved],
-        stat=[f"chi2({len(r.coefs)})" if r.type == "chi2" else "|t|" for r in resolved],
+        coef=[", ".join(lab) for lab in labels],
+        stat=[f"|{lab[0]}|" if ty == "custom" else
+              f"chi2({len(lab)})" if ty == "chi2" else "|t|"
+              for lab, ty in zip(labels, types)],
         statistic=observed, p_value=p_unadj, p_adjusted=p_adj, in_family=in_family,
     ))
     return MaxtResult(results=results, null=null, status=stat_mat, method=resampling,
